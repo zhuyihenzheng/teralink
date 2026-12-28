@@ -286,21 +286,22 @@ class LocalCommandTests(unittest.TestCase):
         self.assertNotIn("  never", text)
 
 
-@unittest.skipUnless(WINDOWS, "Windows only")
+@unittest.skipUnless(WINDOWS or os.environ.get("TERALINK_TEST_TK") == "1", "requires a desktop with Tk")
 class RealTkTests(unittest.TestCase):
     """Builds the real window and every dialog; catches Tcl errors the fake tkinter cannot."""
 
     def test_all_windows_build(self):
         import tkinter as tk
-        from teralink import tasks, ui, vault
+        from teralink import tasks, ui
         from teralink.model import AppData, Connection, Step, Store
+        self.assertIs(ui.tk, tk)
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"TERALINK_DATA_DIR": folder,
                                                                                     "LOCALAPPDATA": folder}):
             store = Store(folder)
             try:
-                ssh = Connection(name="服务器", host="10.0.0.5", username="deploy", protected_password=vault.protect("x"))
+                ssh = Connection(name="服务器", host="10.0.0.5", username="deploy", protected_password="QUJD")
                 rdp_c = Connection(name="桌面", kind="rdp", host="pc", port=3389, username="me",
-                                   protected_password=vault.protect("x"))
+                                   protected_password="QUJD")
                 data = AppData(connections=[ssh, rdp_c], tasks=list(tasks.templates(ssh.id).values()))
                 store.save(data)
                 root = tk.Tk()
@@ -312,8 +313,17 @@ class RealTkTests(unittest.TestCase):
                 root.update()
 
                 def show(dialog):
+                    if isinstance(dialog, ui.ConnectionDialog):
+                        dialog.geometry("540x360")
                     dialog.deiconify()
                     dialog.update()
+                    if isinstance(dialog, ui.ConnectionDialog):
+                        canvas = dialog.body.master
+                        self.assertLess(canvas.yview()[1], 1.0)
+                        canvas.yview_moveto(1)
+                        dialog.update()
+                        self.assertGreater(canvas.yview()[0], 0.0)
+                        self.assertAlmostEqual(canvas.yview()[1], 1.0, places=2)
                     if hasattr(dialog, "on_ok"):
                         dialog.on_ok()
                     if dialog.winfo_exists():

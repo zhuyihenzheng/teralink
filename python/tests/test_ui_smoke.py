@@ -179,7 +179,7 @@ class Font:
 def build_fake_tk():
     tk = types.ModuleType("tkinter")
     for name, value in dict(Tk=Tk, Toplevel=Toplevel, Text=Text, Menu=Menu, StringVar=StringVar,
-                            BooleanVar=BooleanVar, Widget=Widget).items():
+                            BooleanVar=BooleanVar, Widget=Widget, Canvas=Widget).items():
         setattr(tk, name, value)
     ttk = types.ModuleType("tkinter.ttk")
     for name in ("Frame", "Label", "Button", "Entry", "Checkbutton", "Scrollbar", "Notebook", "PanedWindow",
@@ -208,9 +208,16 @@ def build_fake_tk():
 
 class UiSmokeTest(unittest.TestCase):
     def setUp(self):
+        import teralink
+        # Importing a submodule also sets an attribute on its parent package.
+        # Restore both references so the real Tk tests never inherit our fakes.
+        package_ui = mock.patch.object(teralink, "ui", None, create=True)
+        package_ui.start()
+        self.addCleanup(package_ui.stop)
         self.modules = build_fake_tk()
         self.patch = mock.patch.dict(sys.modules, self.modules)
         self.patch.start()
+        self.addCleanup(self.patch.stop)
         sys.modules.pop("teralink.ui", None)
         self.folder = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict(os.environ, {"TERALINK_DATA_DIR": self.folder.name,
@@ -227,8 +234,6 @@ class UiSmokeTest(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.env.stop()
-        self.patch.stop()
-        sys.modules.pop("teralink.ui", None)
         self.folder.cleanup()
 
     def no_errors(self):

@@ -713,7 +713,7 @@ def _task_summary(task: Task, data: AppData, full: bool = False) -> str:
 
 
 class _Dialog(tk.Toplevel):
-    def __init__(self, parent, title: str, size: str, action: str = "保存"):
+    def __init__(self, parent, title: str, size: str, action: str = "保存", scroll: bool = False):
         super().__init__(parent)
         self.withdraw()
         self.title(title)
@@ -721,25 +721,70 @@ class _Dialog(tk.Toplevel):
         width, height = (int(v) for v in size.split("x"))
         width = min(width, self.winfo_screenwidth() - 40)
         height = min(height, self.winfo_screenheight() - 90)
-        self.geometry("%dx%d" % (width, height))
+        self.initial_size = width, height
+        self.geometry("%dx%d" % self.initial_size)
         self.minsize(min(520, width), min(360, height))
         self.result = None
         footer = ttk.Frame(self, padding=(16, 0, 16, 14))
         footer.pack(fill="x", side="bottom")  # packed first so it is never squeezed out
         ttk.Button(footer, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(footer, text=action, style="Accent.TButton", command=self.on_ok).pack(side="right", padx=6)
-        self.body = ttk.Frame(self, padding=16)
-        self.body.pack(fill="both", expand=True)
+        if scroll:
+            self.body = self._scrollable_body()
+        else:
+            self.body = ttk.Frame(self, padding=16)
+            self.body.pack(fill="both", expand=True)
         self.body.columnconfigure(1, weight=1)
         self.row = 0
         self.bind("<Escape>", lambda _e: self.destroy())
 
+    def _scrollable_body(self):
+        canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(fill="both", expand=True)
+        body = ttk.Frame(canvas, padding=16)
+        window = canvas.create_window(0, 0, anchor="nw", window=body)
+
+        def resize(_event):
+            height = max(canvas.winfo_height(), body.winfo_reqheight())
+            canvas.itemconfigure(window, width=canvas.winfo_width(), height=height)
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
+            if height > canvas.winfo_height():
+                bar.pack(side="right", fill="y", before=canvas)
+            else:
+                bar.pack_forget()
+
+        def wheel(event):
+            if event.delta and not isinstance(event.widget, (tk.Text, ttk.Combobox)):
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        def reveal(event):
+            widget = event.widget
+            if not str(widget).startswith(str(body) + "."):
+                return
+            y = widget.winfo_rooty() - canvas.winfo_rooty()
+            bottom = y + widget.winfo_height()
+            if y < 0 or bottom > canvas.winfo_height():
+                delta = y - 4 if y < 0 else bottom - canvas.winfo_height() + 4
+                canvas.yview_moveto((canvas.canvasy(0) + delta) / max(1, body.winfo_height()))
+
+        body.bind("<Configure>", resize)
+        canvas.bind("<Configure>", resize)
+        self.bind("<MouseWheel>", wheel)
+        self.bind("<FocusIn>", reveal)
+        return body
+
     def show(self) -> None:
         self.update_idletasks()
         parent = self.master
-        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.winfo_width()) // 2)
-        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 3)
-        self.geometry("+%d+%d" % (x, y))
+        # A withdrawn Toplevel can still report 1x1 until its first deiconify.
+        width, height = self.initial_size
+        x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - height) // 3
+        x = max(0, min(x, self.winfo_screenwidth() - width - 16))
+        y = max(0, min(y, self.winfo_screenheight() - height - 80))
+        self.geometry("%dx%d+%d+%d" % (width, height, x, y))
         self.deiconify()
         previous = self.grab_current()  # a parent dialog that must get its grab back afterwards
         self.grab_set()
@@ -786,7 +831,7 @@ def _with_button(parent, variable: tk.StringVar, text: str, command: Callable) -
 
 class ConnectionDialog(_Dialog):
     def __init__(self, parent, connection: Optional[Connection]):
-        super().__init__(parent, "新增连接" if connection is None else "编辑连接", "640x760")
+        super().__init__(parent, "新增连接" if connection is None else "编辑连接", "640x760", scroll=True)
         self.original = connection
         c = connection or Connection()
         self.name = tk.StringVar(value=c.name)
@@ -822,7 +867,7 @@ class ConnectionDialog(_Dialog):
         self.after_login.insert("1.0", c.after_login)
         self.field("登录后执行", self.after_login, "仅 SSH。登录成功后依次输入，每行一条，例如：\nsudo su -\ncd /opt/tomcat/logs")
         self.sudo_auto = tk.BooleanVar(value=c.sudo_auto_password)
-        self.sudo_check = ttk.Checkbutton(self.body, text="遇到 sudo 密码提示时自动输入登录密码（只在出现 Password / パスワード / 密码 提示时发送）",
+        self.sudo_check = ttk.Checkbutton(self.body, text="遇到 sudo 密码提示时自动输入登录密码",
                                           variable=self.sudo_auto)
         self.field("", self.sudo_check)
         self.notes = tk.Text(self.body, height=4, wrap="word", font=_PROSE_FONT, **_TEXT_STYLE)
@@ -1024,7 +1069,7 @@ def _server_label(c: Connection) -> str:
 
 class StepDialog(_Dialog):
     def __init__(self, parent, app: App, step: Step):
-        super().__init__(parent, "步骤 · " + STEP_LABELS[step.type], "640x520")
+        super().__init__(parent, "步骤 · " + STEP_LABELS[step.type], "640x580", scroll=True)
         self.app, self.step = app, step
         self.vars = {name: tk.StringVar(value=getattr(step, name))
                      for name in ("name", "cwd", "source_dir", "output", "excludes", "local", "remote_dir",

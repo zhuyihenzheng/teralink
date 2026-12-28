@@ -151,7 +151,7 @@ cd python
 python -m unittest discover -s tests
 ```
 
-测试不需要 Windows、Tera Term、paramiko 或 tkinter：界面测试使用一个假的 tkinter 跑通所有按钮和对话框的逻辑，但不检查实际布局。
+基础测试不需要 Windows、Tera Term、paramiko 或 tkinter。Windows 上会额外运行真实 Tk 窗口测试。在有图形桌面和 tkinter 的 macOS 或 Linux 上，可在 `python` 目录运行 `TERALINK_TEST_TK=1 python3 -m unittest discover -s tests` 检查真实窗口、滚动和长任务按钮。真实 SSH 测试需要专用的 Linux 测试环境，配置见 `tests/test_integration_ssh.py`。
 
 代码结构：
 
