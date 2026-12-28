@@ -3,6 +3,7 @@
 This catches wrong attribute names, broken callbacks and logic errors in ui.py; it does not check the layout.
 On a machine with real tkinter the fake is still used, so the test stays headless.
 """
+import json
 import os
 import sys
 import tempfile
@@ -324,7 +325,8 @@ class UiSmokeTest(unittest.TestCase):
 
         self.app.tasks_tab.tree.selection_set(task.id)
         self.app.tasks_tab.show_details()
-        with mock.patch.object(ui.tasks.remote, "open_session", lambda *a: Session()), \
+        with mock.patch.object(ui._RunDialog, "show", lambda dialog: dialog.on_ok()), \
+                mock.patch.object(ui.tasks.remote, "open_session", lambda *a: Session()), \
                 mock.patch.object(ui.tasks.Runner.__init__, "__defaults__", (lambda *a: Session(),)):
             self.app.tasks_tab.run()
             runner = self.app.runner
@@ -364,6 +366,58 @@ class UiSmokeTest(unittest.TestCase):
         self.assertEqual(self.app.data.connections, [])
         self.app.tasks_tab.refresh()
         self.no_errors()
+
+    def test_import_requires_unique_ssh_target_and_resets_confirmation(self):
+        ui = self.ui
+        first = ui.Connection(name="默认", host="prod.example.com", username="deploy", protected_password="QUJD")
+        other = ui.Connection(name="重复", host="one.example.com", username="test", protected_password="QUJD")
+        self.app.data.connections = [first, other, ui.replace(other, id=ui.new_id(), host="two.example.com"),
+                                     ui.replace(other, id=ui.new_id(), name="桌面", kind=ui.KIND_RDP)]
+        path = os.path.join(self.folder.name, "import.json")
+        self.modules["tkinter.filedialog"].next_path = path
+        for name in ("未找到", "重复", "桌面", "", "默认"):
+            with self.subTest(name=name):
+                step = {"type": "remote", "command": "whoami", "connection_name": name,
+                        "connection_id": other.id}
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump({"teralink_task": 1, "task": {"name": "部署", "confirm": False, "steps": [step]}}, handle)
+                with mock.patch.object(self.app.tasks_tab, "edit_task") as edit:
+                    self.app.tasks_tab.import_task()
+                task = edit.call_args[0][0]
+                self.assertTrue(task.confirm)
+                if name == "默认":
+                    self.assertEqual(task.validate().steps[0].connection_id, first.id)
+                else:
+                    self.assertEqual(task.steps[0].connection_id, "")
+                    with self.assertRaisesRegex(ValueError, "请选择服务器"):
+                        task.validate()
+        self.no_errors()
+
+    def test_edit_preserves_selected_account_when_labels_match(self):
+        ui = self.ui
+        first = ui.Connection(name="同名", host="localhost", username="deploy", protected_password="QUJD")
+        second = ui.replace(first, id=ui.new_id())
+        self.app.data.connections = [first, second]
+        step = ui.Step(type="remote", connection_id=second.id, command="pwd")
+        with mock.patch.object(ui._Dialog, "show", lambda d: d.on_ok()):
+            saved = ui.StepDialog(self.app.root, self.app, step).result
+        self.assertEqual(saved.connection_id, second.id)
+
+    def test_confirm_dialog_shows_actual_actions_and_cancel_does_not_start(self):
+        ui = self.ui
+        c = ui.Connection(name="产品", host="prod.example.com", username="deploy", protected_password="QUJD")
+        task = ui.Task(name="示例", steps=[
+            ui.Step(type="upload", connection_id=c.id, local="app.war", remote_dir="/srv", backup=False),
+            ui.Step(type="remote", name="检查", connection_id=c.id, use_sudo=True, command="whoami\npwd"),
+        ])
+        self.app.commit(ui.AppData(connections=[c], tasks=[task]))
+        text = ui._task_summary(task, self.app.data, full=True)
+        for value in ("deploy@prod.example.com:22", "sudo", "whoami", "pwd", "app.war", "/srv", "不备份"):
+            self.assertIn(value, text)
+        self.assertNotIn(c.protected_password, text)
+        with mock.patch.object(ui._RunDialog, "show", lambda dialog: dialog.destroy()):
+            self.app.tasks_tab.run()
+        self.assertIsNone(self.app.runner)
 
     def test_validation_errors_are_shown_not_raised(self):
         ui = self.ui

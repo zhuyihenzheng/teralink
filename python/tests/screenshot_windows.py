@@ -63,6 +63,8 @@ def main(out: str) -> None:
         ui.ConnectionDialog(root, ssh)
         show.name = "task"
         ui.TaskDialog(root, app, data.tasks[0])
+        show.name = "confirm"
+        ui._RunDialog(root, data.tasks[0], data)
         for step in ("local", "war", "upload", "remote"):
             show.name = step
             ui.StepDialog(root, app, Step(type=step, connection_id=ssh.id))

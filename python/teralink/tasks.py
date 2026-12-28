@@ -7,6 +7,7 @@ import locale
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -14,7 +15,7 @@ from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
 from . import remote, vault
-from .model import STEP_LOCAL, STEP_REMOTE, STEP_UPLOAD, STEP_WAR, AppData, Step, Task
+from .model import KIND_SSH, STEP_LOCAL, STEP_REMOTE, STEP_UPLOAD, STEP_WAR, AppData, Connection, Step, Task
 
 Log = Callable[[str], None]
 
@@ -49,14 +50,20 @@ def resolve_local_file(pattern: str, base: str = "") -> str:
     pattern = os.path.expanduser(pattern)
     if base and not os.path.isabs(pattern):
         pattern = os.path.join(base, pattern)
+    if os.path.isfile(pattern):
+        return pattern  # e.g. an exact WAR path containing [ or ]
     if any(ch in pattern for ch in "*?["):
-        matches = [p for p in glob.glob(pattern) if os.path.isfile(p)]
-        if not matches:
+        matches = (p for p in glob.iglob(pattern) if os.path.isfile(p))
+        newest = max(matches, key=os.path.getmtime, default=None)
+        if newest is None:
             raise StepFailed("没有找到匹配的文件：%s" % pattern)
-        return max(matches, key=os.path.getmtime)
-    if not os.path.isfile(pattern):
-        raise StepFailed("文件不存在：%s" % pattern)
-    return pattern
+        return newest
+    raise StepFailed("文件不存在：%s" % pattern)
+
+
+def _walk_error(error: OSError) -> None:
+    # os.walk otherwise silently skips unreadable directories and produces an incomplete deployment.
+    raise error
 
 
 def build_war(source_dir: str, output: str, excludes: str, log: Log, cancel: threading.Event) -> str:
@@ -68,18 +75,21 @@ def build_war(source_dir: str, output: str, excludes: str, log: Log, cancel: thr
     patterns = [p.strip().replace("\\", "/") for p in excludes.replace(";", ",").split(",") if p.strip()]
     output = os.path.abspath(output)
     source = os.path.abspath(source_dir)
-    temporary = output + ".tmp"
-    if output.startswith(source + os.sep):  # never pack the WAR (or its temp file) into itself
-        for path in (output, temporary):
-            patterns.append(os.path.relpath(path, source).replace("\\", "/"))
-    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    if cancel.is_set():
+        raise Stopped()
+    os.makedirs(os.path.dirname(output), exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(output), prefix=".teralink-", suffix=".tmp", delete=False)
     count = 0
     try:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        with temp, zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive:
+            skip = {os.path.normcase(os.path.realpath(p)) for p in (output, temp.name)}
             has_manifest = os.path.isfile(os.path.join(source, "META-INF", "MANIFEST.MF"))
             if not has_manifest:
                 archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nCreated-By: TeraLink\r\n\r\n")
-            for root, dirs, files in os.walk(source):
+            for root, dirs, files in os.walk(source, onerror=_walk_error):
+                if cancel.is_set():
+                    raise Stopped()
+                real_root = os.path.realpath(root)
                 dirs.sort()
                 relative_root = os.path.relpath(root, source).replace("\\", "/")
                 relative_root = "" if relative_root == "." else relative_root + "/"
@@ -88,14 +98,26 @@ def build_war(source_dir: str, output: str, excludes: str, log: Log, cancel: thr
                     if cancel.is_set():
                         raise Stopped()
                     relative = relative_root + name
-                    if _excluded(relative, patterns):
+                    if os.path.normcase(os.path.join(real_root, name)) in skip or _excluded(relative, patterns):
                         continue
-                    archive.write(os.path.join(root, name), relative)
+                    path = os.path.join(root, name)
+                    info = zipfile.ZipInfo.from_file(path, relative)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with open(path, "rb") as src, archive.open(info, "w") as dst:
+                        while True:
+                            if cancel.is_set():
+                                raise Stopped()
+                            chunk = src.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
                     count += 1
-        os.replace(temporary, output)
+        if cancel.is_set():
+            raise Stopped()
+        os.replace(temp.name, output)
     finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+        if os.path.exists(temp.name):
+            os.remove(temp.name)
     log("  已生成 %s（%d 个文件，%.1f MB）" % (output, count, os.path.getsize(output) / 1048576.0))
     return output
 
@@ -165,13 +187,17 @@ class Runner:
         self.cancel = threading.Event()
         self.sessions: Dict[str, remote.Session] = {}
 
+    def _connection(self, connection_id: str) -> Connection:
+        connection = self.data.connection(connection_id)
+        if connection is None:
+            raise StepFailed("任务引用的服务器连接已被删除，请编辑任务重新选择。")
+        if connection.kind != KIND_SSH:
+            raise StepFailed("「%s」是 RDP 连接，上传和服务器命令需要 SSH 连接。" % connection.name)
+        return connection
+
     def _session(self, connection_id: str) -> remote.Session:
         if connection_id not in self.sessions:
-            connection = self.data.connection(connection_id)
-            if connection is None:
-                raise StepFailed("任务引用的服务器连接已被删除，请编辑任务重新选择。")
-            if connection.kind != "ssh":
-                raise StepFailed("「%s」是 RDP 连接，上传和服务器命令需要 SSH 连接。" % connection.name)
+            connection = self._connection(connection_id)
             self.sessions[connection_id] = self.open_session(connection, self.confirm_host_key, self.log)
         return self.sessions[connection_id]
 
@@ -188,6 +214,13 @@ class Runner:
         self.log("══ 开始任务「%s」 %s" % (task.name, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         ok = True
         try:
+            # Catch a deleted or changed deployment target before running any local build scripts.
+            for index, step in enumerate(task.steps, 1):
+                if step.type in (STEP_UPLOAD, STEP_REMOTE) and not step.ignore_error:
+                    try:
+                        self._connection(step.connection_id)
+                    except StepFailed as error:
+                        raise StepFailed("第 %d 步：%s" % (index, error)) from error
             for index, step in enumerate(task.steps, 1):
                 if self.cancel.is_set():
                     raise Stopped()
@@ -210,6 +243,9 @@ class Runner:
                     break
         except Stopped:
             self.log("■ 已停止。")
+            ok = False
+        except StepFailed as error:
+            self.log("  ✗ %s" % error)
             ok = False
         except Exception as error:  # surface anything unexpected instead of killing the worker silently
             self.log("  ✗ 意外错误：%s: %s" % (type(error).__name__, error))

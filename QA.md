@@ -1,5 +1,11 @@
 # 验证记录
 
+## 2026-12-29 Windows CI
+
+[Windows desktop 运行记录](https://github.com/zhuyihenzheng/teralink/actions/runs/52332821003)在 GitHub 托管的 Windows 环境完成了 27 项检查，包括 DPAPI 往返、密文篡改拒绝和 RDP 密码的 UTF-16LE 编码。WinForms Release 构建无错误和警告，主窗口正常打开并关闭。尚未用 mstsc 登录远程桌面，也未验证公司电脑策略、DPI 和资源占用。
+
+## 2026-09-12 本地验证
+
 日期：2026-09-12。版本：0.2.0 alpha。环境：macOS ARM64，.NET SDK 10.0.401。
 
 ## 已执行

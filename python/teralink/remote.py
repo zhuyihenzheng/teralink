@@ -12,6 +12,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import threading
 from datetime import datetime
@@ -65,22 +66,64 @@ def sudo_wrap(command: str) -> str:
     return "sudo -S -p %s sh -c %s" % (shlex.quote(SUDO_PROMPT), shlex.quote(command))
 
 
-def sudo_install_script(staged: str, staging_dir: str, remote_dir: str, name: str, backup: bool,
-                        owner: str) -> str:
+def _partial_path(directory: str) -> str:
+    return posixpath.join(directory, ".teralink-%s.part" % os.urandom(8).hex())
+
+
+def _backup_path(target: str) -> str:
+    # Two deployments in the same second must not replace each other's backups.
+    return backup_name(target) + "-" + os.urandom(4).hex()
+
+
+def _install_script(partial: str, target: str, backup: bool, staged: str = "", owner: str = "") -> str:
+    """Publish on Linux after scp, or copy a staged upload under sudo before publishing."""
     q = shlex.quote
-    target = posixpath.join(remote_dir, name)
-    partial = posixpath.join(remote_dir, "." + name + ".part")
-    lines = ["set -e", "mkdir -p %s" % q(remote_dir)]
+    lines = ["set -e", "partial=" + q(partial), """trap 'rm -f -- "$partial"' EXIT"""]
+    if staged:
+        lines.extend(["mkdir -p -- " + q(posixpath.dirname(target)), 'cp -- %s "$partial"' % q(staged)])
+        if owner:
+            lines.append('chown -- %s "$partial"' % q(owner))
+        lines.append('chmod 644 "$partial"')
     if backup:
-        lines.append("if [ -e %s ]; then mv %s %s; echo backup:%s; fi" % (
-            q(target), q(target), q(posixpath.join(remote_dir, backup_name(name))), backup_name(name)))
-    lines.append("cp %s %s" % (q(staged), q(partial)))
-    if owner:
-        lines.append("chown %s %s" % (q(owner), q(partial)))
-    lines.append("chmod 644 %s" % q(partial))
-    lines.append("mv -f %s %s" % (q(partial), q(target)))
-    lines.append("rm -rf %s" % q(staging_dir))
+        saved = _backup_path(target)
+        # A same-directory hard link preserves the old version until the atomic replacement.
+        # -T prevents accidentally publishing inside a directory of the same name.
+        lines.append("if [ -e %s ] || [ -L %s ]; then ln -T -- %s %s; echo %s; fi" % (
+            q(target), q(target), q(target), q(saved), q("backup:" + saved)))
+    lines.append('mv -fT -- "$partial" %s' % q(target))
     return "; ".join(lines)
+
+
+def _publish_sftp(sftp, partial: str, target: str, backup: bool, log: Log) -> None:
+    if not backup:
+        try:
+            sftp.posix_rename(partial, target)
+        except IOError:
+            # Plain SFTP rename works for new files. Never delete a live file to force a retry.
+            sftp.rename(partial, target)
+        return
+    try:
+        attributes = sftp.lstat(target)
+    except FileNotFoundError:
+        sftp.rename(partial, target)
+        return
+    if stat.S_ISDIR(attributes.st_mode):
+        raise RemoteError("上传目标是目录：%s" % target)
+    saved = _backup_path(target)
+    try:
+        sftp.rename(target, saved)
+    except IOError as error:
+        raise RemoteError("无法备份 %s，已取消覆盖：%s" % (target, error)) from error
+    try:
+        sftp.rename(partial, target)
+    except Exception as error:
+        try:
+            sftp.rename(saved, target)
+        except Exception as recovery_error:
+            raise RemoteError("发布失败，无法自动恢复 %s。请检查备份 %s：%s" %
+                              (target, saved, recovery_error)) from error
+        raise RemoteError("发布失败，已恢复原文件 %s：%s" % (target, error)) from error
+    log("  已备份原文件为 %s" % saved)
 
 
 class Session:
@@ -164,88 +207,61 @@ class ParamikoSession(Session):
             current = posixpath.join(current, part)
             try:
                 sftp.stat(current)
-            except IOError:
+            except FileNotFoundError:
                 sftp.mkdir(current)
 
     def upload(self, local, remote_dir, remote_name, backup, log, cancel, sudo_password=None, owner=""):
         validate_remote_dir(remote_dir)
-        name = validate_remote_name(remote_name) or os.path.basename(local)
-        if sudo_password is not None:
-            return self._upload_with_sudo(local, remote_dir, name, backup, log, cancel, sudo_password, owner)
-        target = posixpath.join(remote_dir, name)
-        partial = posixpath.join(remote_dir, "." + name + ".part")
-        sftp = self._sftp_client()
-        self._mkdirs(sftp, remote_dir)
-        total = os.path.getsize(local)
-        state = {"next": 10}
-
-        def progress(sent, _size):
-            if cancel.is_set():
-                raise RemoteError("已停止。")
-            percent = int(sent * 100 / total) if total else 100
-            if percent >= state["next"]:
-                log("  上传 %d%%（%s / %s）" % (percent, _human(sent), _human(total)))
-                state["next"] = (percent // 10 + 1) * 10
-
-        log("上传 %s → %s:%s（%s）" % (local, self.connection.host, target, _human(total)))
-        try:
-            # Upload to a hidden temp name first so auto-deployers (e.g. Tomcat) never see a half-written file.
-            sftp.put(local, partial, callback=progress, confirm=True)
-            if backup:
-                try:
-                    sftp.stat(target)
-                    saved = posixpath.join(remote_dir, backup_name(name))
-                    sftp.rename(target, saved)
-                    log("  已备份原文件为 %s" % saved)
-                except IOError:
-                    pass
-            try:
-                sftp.posix_rename(partial, target)
-            except IOError:  # server without posix-rename@openssh.com
-                try:
-                    sftp.remove(target)
-                except IOError:
-                    pass
-                sftp.rename(partial, target)
-        except Exception:
-            try:
-                sftp.remove(partial)
-            except IOError:
-                pass
-            raise
-        log("  上传完成：%s" % target)
-        return target
-
-    def _upload_with_sudo(self, local, remote_dir, name, backup, log, cancel, sudo_password, owner):
-        if owner and not re.match(_OWNER_RE, owner):
+        name = validate_remote_name(remote_name or os.path.basename(local))
+        if owner and not re.fullmatch(_OWNER_RE, owner):
             raise RemoteError("所有者格式应为 用户 或 用户:组，例如 tomcat:tomcat。")
-        sftp = self._sftp_client()
-        staging = "/tmp/teralink-%s" % os.urandom(8).hex()
-        sftp.mkdir(staging, 0o700)  # private to the login user until sudo moves the file
-        staged = posixpath.join(staging, name)
+        if cancel.is_set():
+            raise RemoteError("已停止。")
         total = os.path.getsize(local)
-        state = {"next": 10}
+        target = posixpath.join(remote_dir, name)
+        sftp = self._sftp_client()
+        next_percent = 10
 
         def progress(sent, _size):
+            nonlocal next_percent
             if cancel.is_set():
                 raise RemoteError("已停止。")
             percent = int(sent * 100 / total) if total else 100
-            if percent >= state["next"]:
+            if percent >= next_percent:
                 log("  上传 %d%%（%s / %s）" % (percent, _human(sent), _human(total)))
-                state["next"] = (percent // 10 + 1) * 10
+                next_percent = (percent // 10 + 1) * 10
 
-        target = posixpath.join(remote_dir, name)
-        log("上传 %s → %s:%s（%s，经 %s 用 sudo 放入）" % (local, self.connection.host, target, _human(total), staging))
+        partial = _partial_path(remote_dir)
+        staging = ""
+        if sudo_password is None:
+            self._mkdirs(sftp, remote_dir)
+            upload_path = partial
+        else:
+            staging = "/tmp/teralink-%s" % os.urandom(8).hex()
+            sftp.mkdir(staging, 0o700)
+            upload_path = posixpath.join(staging, name)
         try:
-            sftp.put(local, staged, callback=progress, confirm=True)
-            code = self.run(sudo_install_script(staged, staging, remote_dir, name, backup, owner),
-                            log, cancel, sudo_password, quiet=True)
-            if code != 0:
-                raise RemoteError("sudo 放入 %s 失败（退出码 %d）。" % (remote_dir, code))
+            log("上传 %s → %s:%s（%s%s）" % (local, self.connection.host, target, _human(total),
+                                             "，用 sudo 放入" if staging else ""))
+            sftp.put(local, upload_path, callback=progress, confirm=True)
+            if cancel.is_set():  # also covers empty files and cancellation on the final progress callback
+                raise RemoteError("已停止。")
+            if staging:
+                script = _install_script(partial, target, backup, upload_path, owner)
+                if self.run(script, log, cancel, sudo_password, quiet=True) != 0:
+                    raise RemoteError("sudo 放入 %s 失败，请检查目录、所有者及备份权限。" % remote_dir)
+            else:
+                _publish_sftp(sftp, partial, target, backup, log)
+                upload_path = ""  # the rename consumed the temporary file
         finally:
-            for path in (staged, staging):
+            if upload_path:
                 try:
-                    (sftp.remove if path == staged else sftp.rmdir)(path)
+                    sftp.remove(upload_path)
+                except IOError:
+                    pass
+            if staging:
+                try:
+                    sftp.rmdir(staging)
                 except IOError:
                     pass
         log("  上传完成：%s%s" % (target, "（所有者 %s）" % owner if owner else ""))
@@ -338,22 +354,29 @@ class OpenSshSession(Session):
         if sudo_password is not None:
             raise RemoteError("sudo 步骤需要 paramiko，请先运行 install-deps.bat。")
         validate_remote_dir(remote_dir)
-        name = validate_remote_name(remote_name) or os.path.basename(local)
+        name = validate_remote_name(remote_name or os.path.basename(local))
         target = posixpath.join(remote_dir, name)
-        partial = posixpath.join(remote_dir, "." + name + ".part")
-        q = shlex.quote
-        if self._exec(["ssh"] + self._options("-p") + [self._target(), "mkdir -p " + q(remote_dir)], log, cancel):
+        partial = _partial_path(remote_dir)
+        ssh = ["ssh"] + self._options("-p") + [self._target()]
+        if cancel.is_set():
+            raise RemoteError("已停止。")
+        if self._exec(ssh + ["mkdir -p -- " + shlex.quote(remote_dir)], log, cancel):
             raise RemoteError("无法在服务器创建目录 %s（OpenSSH 只支持密钥登录）。" % remote_dir)
         log("上传 %s → %s:%s" % (local, self.connection.host, target))
-        if self._exec(["scp"] + self._options("-P") + [local, "%s:%s" % (self._target(), partial)], log, cancel):
-            raise RemoteError("scp 上传失败。")
-        script = ""
-        if backup:
-            script = "if [ -e %s ]; then mv %s %s; fi; " % (q(target), q(target),
-                                                             q(posixpath.join(remote_dir, backup_name(name))))
-        script += "mv -f %s %s" % (q(partial), q(target))
-        if self._exec(["ssh"] + self._options("-p") + [self._target(), script], log, cancel):
-            raise RemoteError("上传后重命名失败。")
+        try:
+            scp = ["scp"] + self._options("-P") + [local, "%s:%s" % (self._target(), partial)]
+            if self._exec(scp, log, cancel):
+                raise RemoteError("scp 上传失败。")
+            if cancel.is_set():
+                raise RemoteError("已停止。")
+            if self._exec(ssh + [_install_script(partial, target, backup)], log, cancel):
+                raise RemoteError("上传后备份或重命名失败。")
+        except Exception:
+            try:
+                self._exec(ssh + ["rm -f -- " + shlex.quote(partial)], log, threading.Event())
+            except (OSError, RemoteError):
+                pass
+            raise
         log("  上传完成：%s" % target)
         return target
 

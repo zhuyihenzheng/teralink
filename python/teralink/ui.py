@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
@@ -453,6 +454,9 @@ class TasksTab(ttk.Frame):
         for column, title, width in (("name", "任务", 240), ("steps", "步骤", 60), ("servers", "服务器", 220)):
             self.tree.heading(column, text=title)
             self.tree.column(column, width=width, anchor="w")
+        scroll = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self.show_details())
         self.tree.bind("<Double-1>", lambda _e: self.run())
@@ -460,17 +464,17 @@ class TasksTab(ttk.Frame):
         right = ttk.Frame(self, padding=(16, 0, 0, 0), width=380)
         right.pack(side="left", fill="y")
         right.pack_propagate(False)
-        self.title = ttk.Label(right, text="", style="Title.TLabel", wraplength=360)
-        self.title.pack(anchor="w")
-        self.details = ttk.Label(right, text="", wraplength=360, justify="left")
-        self.details.pack(anchor="w", pady=(8, 12))
+        self.title = ttk.Label(right, text="", style="Title.TLabel")
+        self.title.pack(fill="x")
         run_bar = ttk.Frame(right)
-        run_bar.pack(anchor="w")
+        run_bar.pack(anchor="w", pady=(6, 0))
         self.run_button = ttk.Button(run_bar, text="▶ 运行", style="Accent.TButton", command=self.run)
         self.run_button.pack(side="left")
         self.stop_button = ttk.Button(run_bar, text="■ 停止", command=self.stop)
         self.stop_button.pack(side="left", padx=6)
-        edit_bar = ttk.Frame(right)
+        actions = ttk.Frame(right)
+        actions.pack(side="bottom", fill="x")
+        edit_bar = ttk.Frame(actions)
         edit_bar.pack(anchor="w", pady=(10, 0))
         ttk.Button(edit_bar, text="＋ 新建", command=lambda: self.edit_task(None)).pack(side="left", padx=(0, 6))
         template_button = ttk.Menubutton(edit_bar, text="从模板新建")
@@ -479,18 +483,21 @@ class TasksTab(ttk.Frame):
             template_menu.add_command(label=label, command=lambda name=label: self.from_template(name))
         template_button["menu"] = template_menu
         template_button.pack(side="left")
-        edit_bar2 = ttk.Frame(right)
+        edit_bar2 = ttk.Frame(actions)
         edit_bar2.pack(anchor="w", pady=(6, 0))
         self.edit_button = ttk.Button(edit_bar2, text="编辑", command=lambda: self.edit_task(self.selected()))
         self.copy_button = ttk.Button(edit_bar2, text="复制", command=self.copy)
         self.delete_button = ttk.Button(edit_bar2, text="删除", command=self.delete)
         for button in (self.edit_button, self.copy_button, self.delete_button):
             button.pack(side="left", padx=(0, 6))
-        share = ttk.Frame(right)
+        share = ttk.Frame(actions)
         share.pack(anchor="w", pady=(6, 0))
         self.export_button = ttk.Button(share, text="导出任务…", command=self.export_task)
         self.export_button.pack(side="left", padx=(0, 6))
         ttk.Button(share, text="导入任务…", command=self.import_task).pack(side="left")
+        self.details = scrolledtext.ScrolledText(right, wrap="word", font=_PROSE_FONT, height=5, width=1,
+                                                 state="disabled", relief="flat", padx=6, pady=6)
+        self.details.pack(fill="both", expand=True, pady=(8, 0))
         self.refresh()
 
     def selected(self) -> Optional[Task]:
@@ -521,22 +528,19 @@ class TasksTab(ttk.Frame):
         t = self.selected()
         running = self.app.runner is not None
         if t is None:
-            self.title.configure(text="把重复操作变成一键")
-            self.details.configure(text="任务由多个步骤组成：本地命令/脚本、生成 WAR、上传到 Linux 服务器、"
-                                        "在服务器执行命令。\n\n点「从模板新建」最快上手。上传和服务器命令使用"
-                                        "「连接」页保存的 SSH 账号密码。")
+            self.title.configure(text="还没有任务")
+            text = "点击「从模板新建」添加本地命令、生成 WAR、上传或服务器命令。\n\n上传和服务器命令需要先保存 SSH 连接。"
         else:
             self.title.configure(text=t.name)
-            lines = [t.description, ""] if t.description else []
-            for index, step in enumerate(t.steps, 1):
-                server = ""
-                if step.type in (STEP_UPLOAD, STEP_REMOTE):
-                    c = self.app.data.connection(step.connection_id)
-                    server = " @ %s" % (c.name if c else "（连接已删除）")
-                lines.append("%d. [%s] %s%s" % (index, STEP_LABELS[step.type], step.title(), server))
-            lines.append("")
-            lines.append("运行前确认：%s" % ("是" if t.confirm else "否"))
-            self.details.configure(text="\n".join(lines))
+            text = "运行前确认：%s\n\n" % ("是" if t.confirm else "否")
+            if t.description:
+                text += t.description + "\n\n"
+            text += _task_summary(t, self.app.data)
+        self.details.configure(state="normal")
+        self.details.delete("1.0", "end")
+        self.details.insert("1.0", text)
+        self.details.see("1.0")
+        self.details.configure(state="disabled")
         has = t is not None
         self.run_button.state(["!disabled" if has and not running else "disabled"])
         self.stop_button.state(["!disabled" if running else "disabled"])
@@ -589,7 +593,7 @@ class TasksTab(ttk.Frame):
         t = self.selected()
         if t is None:
             return
-        path = filedialog.asksaveasfilename(parent=self.app.root, title="导出任务（不含任何密码）",
+        path = filedialog.asksaveasfilename(parent=self.app.root, title="导出任务（含命令原文，不含连接密码）",
                                             defaultextension=".json", initialfile=t.name + ".json",
                                             filetypes=[("任务 JSON", "*.json")])
         if not path:
@@ -603,7 +607,7 @@ class TasksTab(ttk.Frame):
         try:
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
-            self.app.status.set("已导出到 %s（不含密码）。" % path)
+            self.app.status.set("已导出到 %s。分享前请检查命令和路径。" % path)
         except OSError as error:
             self.app.error(error)
 
@@ -617,19 +621,24 @@ class TasksTab(ttk.Frame):
             if not isinstance(raw, dict) or raw.get("teralink_task") != 1:
                 raise ValueError("不是 TeraLink 导出的任务文件。")
             item = dict(raw["task"])
-            names = {c.name: c.id for c in self.app.data.connections if c.kind == KIND_SSH}
-            missing = set()
-            for step in item.get("steps", []):
+            names = defaultdict(list)
+            for connection in self.app.data.connections:
+                if connection.kind == KIND_SSH:
+                    names[connection.name].append(connection.id)
+            unresolved = []
+            for index, step in enumerate(item.get("steps", []), 1):
                 name = step.pop("connection_name", "")
                 if step.get("type") in (STEP_UPLOAD, STEP_REMOTE):
-                    step["connection_id"] = names.get(name, self._default_connection())
-                    if name and name not in names:
-                        missing.add(name)
+                    matches = names.get(name, [])
+                    step["connection_id"] = matches[0] if len(matches) == 1 else ""
+                    if not step["connection_id"]:
+                        unresolved.append("第 %d 步  %s" % (index, name or "（缺少连接名称）"))
             item["id"] = new_id()
+            item["confirm"] = True
             task = AppData.from_json({"tasks": [item]}).tasks[0]
-            if missing:
-                messagebox.showinfo("导入任务", "本机没有这些名称的连接，已先替换为默认连接，请编辑任务确认：\n"
-                                    + "\n".join(sorted(missing)), parent=self.app.root)
+            if unresolved:
+                messagebox.showinfo("导入任务", "有 %d 步缺少唯一匹配的 SSH 连接。请编辑标为「未选择」的步骤，手动选择服务器。\n\n"
+                                    % len(unresolved) + "\n".join(unresolved[:8]), parent=self.app.root)
             self.edit_task(task, is_new=True)
         except Exception as error:
             self.app.error(error, "导入失败")
@@ -648,12 +657,8 @@ class TasksTab(ttk.Frame):
         except ValueError as error:
             self.app.error(error, "任务配置有误")
             return
-        if t.confirm:
-            summary = "\n".join("%d. [%s] %s" % (i, STEP_LABELS[s.type], s.title()) for i, s in enumerate(t.steps, 1))
-            if not messagebox.askyesno("运行任务", "运行「%s」？\n\n%s\n\n服务器：%s" % (t.name, summary,
-                                                                                  self._server_names(t)),
-                                       parent=self.app.root):
-                return
+        if t.confirm and not _RunDialog(self.app.root, t, self.app.data).result:
+            return
         runner = tasks.Runner(self.app.data, self.app.log, self.app.confirm_host_key)
         self.app.runner = runner
         self.show_details()
@@ -678,8 +683,37 @@ class TasksTab(ttk.Frame):
             self.app.root.bell()
 
 
+def _task_summary(task: Task, data: AppData, full: bool = False) -> str:
+    lines = []
+    for index, step in enumerate(task.steps, 1):
+        title = "%d. %s" % (index, STEP_LABELS[step.type])
+        if step.use_sudo:
+            title += " [sudo]"
+        if step.ignore_error:
+            title += " [失败时继续]"
+        lines.append(title + "  " + (step.name if full else step.title()))
+        if step.type in (STEP_UPLOAD, STEP_REMOTE):
+            c = data.connection(step.connection_id)
+            lines.append("    " + (_server_label(c) if c else "（连接已删除）"))
+        if full:
+            if step.type == STEP_WAR:
+                lines.append("    %s → %s" % (step.source_dir, step.output))
+            elif step.type == STEP_UPLOAD:
+                lines.append("    %s → %s/%s" % (step.local, step.remote_dir.rstrip("/"),
+                                                step.remote_name or "（沿用本地文件名）"))
+                lines.append("    " + ("覆盖前备份" if step.backup else "覆盖前不备份"))
+                if step.owner:
+                    lines.append("    所有者  " + step.owner)
+            else:
+                if step.type == STEP_LOCAL and step.cwd:
+                    lines.append("    工作目录  " + step.cwd)
+                lines.extend("    " + line for line in step.command.splitlines())
+            lines.append("")
+    return "\n".join(lines)
+
+
 class _Dialog(tk.Toplevel):
-    def __init__(self, parent, title: str, size: str):
+    def __init__(self, parent, title: str, size: str, action: str = "保存"):
         super().__init__(parent)
         self.withdraw()
         self.title(title)
@@ -693,7 +727,7 @@ class _Dialog(tk.Toplevel):
         footer = ttk.Frame(self, padding=(16, 0, 16, 14))
         footer.pack(fill="x", side="bottom")  # packed first so it is never squeezed out
         ttk.Button(footer, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(footer, text="保存", style="Accent.TButton", command=self.on_ok).pack(side="right", padx=6)
+        ttk.Button(footer, text=action, style="Accent.TButton", command=self.on_ok).pack(side="right", padx=6)
         self.body = ttk.Frame(self, padding=16)
         self.body.pack(fill="both", expand=True)
         self.body.columnconfigure(1, weight=1)
@@ -725,6 +759,22 @@ class _Dialog(tk.Toplevel):
 
     def on_ok(self) -> None:
         raise NotImplementedError
+
+
+class _RunDialog(_Dialog):
+    def __init__(self, parent, task: Task, data: AppData):
+        super().__init__(parent, "确认运行任务", "700x480", action="确认运行")
+        ttk.Label(self.body, text="「%s」共 %d 步，请核对命令和目标服务器。" % (task.name, len(task.steps)),
+                  wraplength=600).pack(anchor="w", pady=(0, 8))
+        preview = scrolledtext.ScrolledText(self.body, wrap="word", font=_PROSE_FONT, padx=8, pady=8)
+        preview.pack(fill="both", expand=True)
+        preview.insert("1.0", _task_summary(task, data, full=True))
+        preview.configure(state="disabled")
+        self.show()
+
+    def on_ok(self) -> None:
+        self.result = True
+        self.destroy()
 
 
 def _with_button(parent, variable: tk.StringVar, text: str, command: Callable) -> ttk.Frame:
@@ -967,6 +1017,11 @@ class TaskDialog(_Dialog):
             messagebox.showerror("无法保存", str(error), parent=self)
 
 
+def _server_label(c: Connection) -> str:
+    host = "[%s]" % c.host if ":" in c.host else c.host
+    return "%s（%s@%s:%d）" % (c.name, c.username, host, c.port)
+
+
 class StepDialog(_Dialog):
     def __init__(self, parent, app: App, step: Step):
         super().__init__(parent, "步骤 · " + STEP_LABELS[step.type], "640x520")
@@ -977,8 +1032,16 @@ class StepDialog(_Dialog):
         self.use_sudo = tk.BooleanVar(value=step.use_sudo)
         self.backup = tk.BooleanVar(value=step.backup)
         self.ignore_error = tk.BooleanVar(value=step.ignore_error)
-        self.ssh = [c for c in app.data.connections if c.kind == KIND_SSH]
-        self.server = tk.StringVar(value=next((self._label(c) for c in self.ssh if c.id == step.connection_id), ""))
+        ssh = [c for c in app.data.connections if c.kind == KIND_SSH]
+        counts = Counter(_server_label(c) for c in ssh)
+        self.servers = {}
+        for index, c in enumerate(ssh, 1):
+            label = _server_label(c)
+            if counts[label] > 1:
+                label = "%d. %s · %s" % (index, c.group or "未分组", label)
+            self.servers[label] = c.id
+        self.server = tk.StringVar(value=next((label for label, connection_id in self.servers.items()
+                                               if connection_id == step.connection_id), ""))
         self.command: Optional[tk.Text] = None
 
         self.field("步骤名称", ttk.Entry(self.body, textvariable=self.vars["name"]), "可选，显示在日志和列表中")
@@ -998,9 +1061,8 @@ class StepDialog(_Dialog):
             self.field("排除", ttk.Entry(self.body, textvariable=self.vars["excludes"]),
                        "逗号分隔，例如 *.bak, .git, WEB-INF/classes/test")
         else:
-            box = ttk.Combobox(self.body, textvariable=self.server, state="readonly",
-                               values=[self._label(c) for c in self.ssh])
-            self.field("服务器", box, "" if self.ssh else "还没有 SSH 连接，请先在「连接」页新增（类型选 Tera Term · SSH）。")
+            box = ttk.Combobox(self.body, textvariable=self.server, state="readonly", values=list(self.servers))
+            self.field("服务器", box, "" if self.servers else "还没有 SSH 连接，请先在「连接」页新增（类型选 Tera Term · SSH）。")
             if step.type == STEP_UPLOAD:
                 self.field("本地文件", _with_button(self.body, self.vars["local"], "浏览…", self._pick_local),
                            "可用通配符（target\\*.war 取最新的一个），或 ${ARTIFACT} 引用上一步生成的 WAR")
@@ -1008,7 +1070,7 @@ class StepDialog(_Dialog):
                            "绝对路径，例如 /opt/tomcat/webapps；不存在会自动创建")
                 self.field("服务器文件名", ttk.Entry(self.body, textvariable=self.vars["remote_name"]),
                            "可选，留空沿用本地文件名；例如 myapp.war")
-                self.field("", ttk.Checkbutton(self.body, text="覆盖前把原文件改名备份（.bak-时间）",
+                self.field("", ttk.Checkbutton(self.body, text="覆盖前备份原文件（备份失败时停止）",
                                                variable=self.backup))
                 self.field("", ttk.Checkbutton(self.body, text="用 sudo 放入（目录需要 root 权限时，例如 /opt/tomcat/webapps）",
                                                variable=self.use_sudo),
@@ -1023,10 +1085,6 @@ class StepDialog(_Dialog):
                                                variable=self.use_sudo))
         self.field("", ttk.Checkbutton(self.body, text="此步失败时继续执行后续步骤", variable=self.ignore_error))
         self.show()
-
-    @staticmethod
-    def _label(c: Connection) -> str:
-        return "%s（%s@%s:%d）" % (c.name, c.username, c.host, c.port)
 
     def _text(self, value: str) -> tk.Text:
         widget = tk.Text(self.body, height=6, wrap="none", font=("Consolas", 10), **_TEXT_STYLE)
@@ -1071,7 +1129,7 @@ class StepDialog(_Dialog):
     def on_ok(self) -> None:
         try:
             values = {name: var.get().strip() for name, var in self.vars.items()}
-            connection_id = next((c.id for c in self.ssh if self._label(c) == self.server.get()), "")
+            connection_id = self.servers.get(self.server.get(), "")
             command = self.command.get("1.0", "end-1c").strip() if self.command is not None else ""
             use_sudo = self.use_sudo.get() and self.step.type in (STEP_UPLOAD, STEP_REMOTE)
             if not use_sudo:

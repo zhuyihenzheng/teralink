@@ -8,6 +8,8 @@ import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("TERALINK_INSECURE_TEST_VAULT", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -21,8 +23,12 @@ HOST = os.environ.get("TERALINK_SSH_TEST_HOST")
 @unittest.skipUnless(HOST and remote.paramiko is not None, "needs TERALINK_SSH_TEST_HOST and paramiko")
 class RealSshTests(unittest.TestCase):
     def setUp(self):
-        self.data_dir = tempfile.mkdtemp()
-        os.environ["TERALINK_DATA_DIR"] = self.data_dir
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data_dir = folder.name
+        env = mock.patch.dict(os.environ, {"TERALINK_DATA_DIR": self.data_dir})
+        env.start()
+        self.addCleanup(env.stop)
         self.connection = Connection(
             name="ci", host=HOST, port=int(os.environ.get("TERALINK_SSH_TEST_PORT", "22")),
             username=os.environ["TERALINK_SSH_TEST_USER"],
@@ -74,9 +80,76 @@ class RealSshTests(unittest.TestCase):
             self.assertIn("myapp.war.bak-", text)
             self.assertIn("300000", text)
             self.assertIn("err", text, "stderr is merged into the log")
-            self.assertNotIn(".myapp.war.part", text.split("$ ls")[-1])
+            self.assertNotIn(".part", text.split("$ ls")[-1])
         finally:
             session.close()
+
+    def test_backup_conflict_and_failed_publish_preserve_live_file(self):
+        session = self.session()
+        self.addCleanup(session.close)
+        local = Path(self.data_dir) / "app.war"
+        local.write_bytes(b"live")
+        cancel = threading.Event()
+        args = (str(local), self.remote_dir, "app.war", True, self.lines.append, cancel)
+        target = session.upload(*args)
+        sftp = session._sftp_client()
+        local.write_bytes(b"new")
+        # Force the real SFTP server to refuse a rename over an existing backup.
+        saved = target + ".bak-previous"
+        with sftp.open(saved, "wb") as handle:
+            handle.write(b"earlier")
+        with mock.patch.object(remote, "_backup_path", return_value=saved):
+            with self.assertRaisesRegex(remote.RemoteError, "无法备份"):
+                session.upload(*args)
+        with sftp.open(saved) as handle:
+            self.assertEqual(handle.read(), b"earlier")
+        with sftp.open(target) as handle:
+            self.assertEqual(handle.read(), b"live")
+
+        rename = sftp.rename
+
+        def reject_publish(source, dest):
+            if source.endswith(".part"):
+                raise PermissionError("publish")
+            rename(source, dest)
+
+        with mock.patch.object(sftp, "rename", reject_publish):
+            with self.assertRaisesRegex(remote.RemoteError, "已恢复"):
+                session.upload(*args)
+        with sftp.open(target) as handle:
+            self.assertEqual(handle.read(), b"live")
+        self.assertEqual(sorted(sftp.listdir(self.remote_dir)), ["app.war", "app.war.bak-previous"])
+
+    def test_cancel_on_last_packet_does_not_publish(self):
+        session = self.session()
+        self.addCleanup(session.close)
+        local = Path(self.data_dir) / "small.war"
+        local.write_bytes(b"one packet")
+        cancel = threading.Event()
+
+        def stop(line):
+            if "上传 100%" in line:
+                cancel.set()
+
+        with self.assertRaisesRegex(remote.RemoteError, "已停止"):
+            session.upload(str(local), self.remote_dir, "small.war", True, stop, cancel)
+        self.assertEqual(session._sftp_client().listdir(self.remote_dir), [])
+
+    def test_sudo_owner_failure_keeps_original_and_cleans_partial(self):
+        session = self.session()
+        self.addCleanup(session.close)
+        local = Path(self.data_dir) / "app.war"
+        local.write_bytes(b"live")
+        password = vault.unprotect(self.connection.protected_password)
+        args = (str(local), self.remote_dir, "app 'one'.war", True, self.lines.append, threading.Event(), password)
+        target = session.upload(*args)
+        local.write_bytes(b"new")
+        with self.assertRaisesRegex(remote.RemoteError, "sudo"):
+            session.upload(*args, owner="teralink-nonexistent-owner")
+        sftp = session._sftp_client()
+        with sftp.open(target) as handle:
+            self.assertEqual(handle.read(), b"live")
+        self.assertEqual(sftp.listdir(self.remote_dir), ["app 'one'.war"])
 
     def test_cancel_mid_upload_leaves_no_part_file(self):
         session = self.session()

@@ -7,6 +7,8 @@ import threading
 import time
 import unittest
 import zipfile
+from pathlib import Path
+from unittest import mock
 
 os.environ["TERALINK_INSECURE_TEST_VAULT"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -250,6 +252,49 @@ class ExpandTests(unittest.TestCase):
 
 
 class WarTests(unittest.TestCase):
+    def test_rebuild_inside_source_with_brackets_preserves_unrelated_tmp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            web = Path(folder)
+            (web / "index.html").write_bytes(b"hello")
+            output = web / "app[1].war"
+            output.write_bytes(b"previous")
+            other = web / "app[1].war.tmp"
+            other.write_bytes(b"unrelated")
+            tasks.build_war(folder, str(output), "*.tmp", lambda line: None, threading.Event())
+            self.assertEqual(other.read_bytes(), b"unrelated")
+            self.assertEqual(tasks.resolve_local_file(str(output)), str(output))
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(sorted(archive.namelist()), ["META-INF/MANIFEST.MF", "index.html"])
+                self.assertEqual(archive.read("index.html"), b"hello")
+
+    def test_cancel_on_last_file_keeps_existing_war(self):
+        with tempfile.TemporaryDirectory() as folder:
+            web = Path(folder)
+            (web / "index.html").write_bytes(b"hello")
+            output = web / "app.war"
+            output.write_bytes(b"previous")
+            cancel = threading.Event()
+            original = zipfile.ZipFile.open
+
+            def stop_at_last_file(archive, name, *args, **kwargs):
+                if isinstance(name, zipfile.ZipInfo) and name.filename == "index.html":
+                    cancel.set()
+                return original(archive, name, *args, **kwargs)
+
+            with mock.patch.object(zipfile.ZipFile, "open", stop_at_last_file), self.assertRaises(tasks.Stopped):
+                tasks.build_war(folder, str(output), "", lambda line: None, cancel)
+            self.assertEqual(output.read_bytes(), b"previous")
+            self.assertEqual(sorted(os.listdir(folder)), ["app.war", "index.html"])
+
+    def test_unreadable_subdirectory_fails_whole_build(self):
+        def fail_walk(source, onerror):
+            onerror(PermissionError(source))
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(os, "walk", fail_walk):
+            with self.assertRaises(PermissionError):
+                tasks.build_war(folder, os.path.join(folder, "app.war"), "", lambda line: None, threading.Event())
+            self.assertEqual(os.listdir(folder), [])
+
     def test_build_war_with_excludes(self):
         with tempfile.TemporaryDirectory() as folder:
             web = os.path.join(folder, "web")
@@ -402,8 +447,11 @@ class RunnerTests(unittest.TestCase):
 
     def test_deleted_connection(self):
         runner, lines = self.runner()
-        task = Task(name="t", steps=[Step(type=STEP_REMOTE, connection_id="f" * 32, command="x")])
-        self.assertFalse(runner.run(task))
+        task = Task(name="t", steps=[Step(command="echo should-not-start"),
+                                     Step(type=STEP_REMOTE, connection_id="f" * 32, command="x")])
+        with mock.patch.object(tasks, "run_local") as local:
+            self.assertFalse(runner.run(task))
+            local.assert_not_called()
         self.assertTrue(any("已被删除" in line for line in lines))
 
     def test_cancel_stops_long_local_command(self):
@@ -486,15 +534,44 @@ class SudoScriptTests(unittest.TestCase):
     def test_wrap_and_install_script_quote_everything(self):
         self.assertEqual(remote.sudo_wrap("ls -l '/opt/x y'"),
                          "sudo -S -p '[teralink-sudo-password]' sh -c 'ls -l '\"'\"'/opt/x y'\"'\"''")
-        script = remote.sudo_install_script("/tmp/teralink-1/a b.war", "/tmp/teralink-1", "/opt/tomcat/webapps",
-                                            "a b.war", True, "tomcat:tomcat")
-        self.assertIn("cp '/tmp/teralink-1/a b.war' '/opt/tomcat/webapps/.a b.war.part'", script)
-        self.assertIn("chown tomcat:tomcat '/opt/tomcat/webapps/.a b.war.part'", script)
-        self.assertIn("mv -f '/opt/tomcat/webapps/.a b.war.part' '/opt/tomcat/webapps/a b.war'", script)
+        script = remote._install_script("/opt/web apps/.temp.part", "/opt/web apps/a b.war", True,
+                                        "/tmp/teralink-1/a b.war", "tomcat:tomcat")
+        self.assertIn("partial='/opt/web apps/.temp.part'", script)
+        self.assertIn("cp -- '/tmp/teralink-1/a b.war'", script)
+        self.assertIn('chown -- tomcat:tomcat "$partial"', script)
+        self.assertIn('mv -fT -- "$partial" \'/opt/web apps/a b.war\'', script)
+        self.assertLess(script.index("chmod"), script.index("ln -T"))
+        self.assertLess(script.index("ln -T"), script.index("mv -fT"))
         self.assertTrue(script.startswith("set -e"))
 
 
 class RemoteHelperTests(unittest.TestCase):
+    def test_failed_overwrite_never_unlinks_target(self):
+        sftp = mock.Mock()
+        sftp.posix_rename.side_effect = OSError("unsupported")
+        sftp.rename.side_effect = FileExistsError()
+        with self.assertRaises(FileExistsError):
+            remote._publish_sftp(sftp, "/temp", "/live", False, self.fail)
+        sftp.remove.assert_not_called()
+
+    def test_rollback_failure_reports_backup_location(self):
+        sftp = mock.Mock()
+        sftp.lstat.return_value.st_mode = 0o100644
+        sftp.rename.side_effect = [None, OSError("publish"), OSError("rollback")]
+        with self.assertRaisesRegex(remote.RemoteError, "/live.bak-"):
+            remote._publish_sftp(sftp, "/temp", "/live", True, self.fail)
+        sftp.remove.assert_not_called()
+
+    def test_scp_failure_cleans_only_its_own_temporary_file(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"TERALINK_DATA_DIR": folder}):
+            session = remote.OpenSshSession(make_connection())
+            with mock.patch.object(session, "_exec", side_effect=[0, 1, 0]) as execute:
+                with self.assertRaises(remote.RemoteError):
+                    session.upload("a.war", "/web", "a.war", True, lambda line: None, threading.Event())
+            partial = execute.call_args_list[1][0][0][-1].split(":", 1)[1]
+            self.assertRegex(partial, r"^/web/\.teralink-[a-f0-9]+\.part$")
+            self.assertEqual(execute.call_args_list[2][0][0][-1], "rm -f -- " + partial)
+
     def test_fingerprint_and_backup_name(self):
         self.assertTrue(remote.sha256_fingerprint(b"key").startswith("SHA256:"))
         from datetime import datetime

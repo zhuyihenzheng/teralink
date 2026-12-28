@@ -327,6 +327,14 @@ class RealTkTests(unittest.TestCase):
                     for step in data.tasks[0].steps + data.tasks[1].steps:
                         self.assertIsNotNone(ui.StepDialog(root, app, step).result)
                     ui.StepDialog(root, app, Step(type="local", command="echo"))
+                    long_task = ui.Task(name="长任务" * 20, description="多行说明\n" * 50,
+                                        steps=[Step(command="echo step") for _ in range(100)])
+                    root.geometry("1000x640")
+                    app.commit(AppData(tasks=[long_task]))
+                    root.update()
+                    self.assertTrue(app.tasks_tab.run_button.winfo_ismapped())
+                    self.assertTrue(app.tasks_tab.stop_button.winfo_ismapped())
+                    self.assertTrue(ui._RunDialog(root, long_task, app.data).result)
                 app.log("日志")
                 app._drain_events()
                 root.update()
