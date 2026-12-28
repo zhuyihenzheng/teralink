@@ -1,0 +1,43 @@
+name: Windows desktop
+
+on:
+  push:
+    paths: ["src/**", "tests/**", "global.json", "Directory.Build.props", ".github/workflows/dotnet.yml"]
+  pull_request:
+    paths: ["src/**", "tests/**", "global.json", "Directory.Build.props", ".github/workflows/dotnet.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Core and Windows DPAPI checks
+        run: dotnet run --project tests/TeraLink.Checks -c Release
+      - name: Build WinForms
+        run: dotnet build src/TeraLink.Windows -c Release
+      - name: Open and close the main window
+        shell: pwsh
+        run: |
+          $app = Start-Process .\src\TeraLink.Windows\bin\Release\net10.0-windows\TeraLink.exe -PassThru
+          try {
+            for ($i = 0; $i -lt 60; $i++) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "TeraLink exited before showing its window" }
+              if ($app.MainWindowTitle -eq "TeraLink · Tera Term / RDP") { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($i -eq 60 -or !$app.Responding) { throw "Main window did not become ready" }
+            if (!$app.CloseMainWindow() -or !$app.WaitForExit(10000) -or $app.ExitCode -ne 0) {
+              throw "Main window did not close cleanly"
+            }
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+          }
