@@ -14,6 +14,7 @@ from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 from typing import Callable, List, Optional
 
 from . import __version__, rdp, remote, tasks, teraterm, vault
+from .logcodec import ENCODING_LABELS
 from .model import (KIND_RDP, KIND_SSH, STEP_LABELS, STEP_LOCAL, STEP_REMOTE, STEP_TYPES, STEP_UPLOAD, STEP_WAR,
                     AppData, Connection, Step, Task, clone_task, import_legacy, merge_connections, new_id, now_iso,
                     validate_host)
@@ -692,6 +693,7 @@ def _task_summary(task: Task, data: AppData, full: bool = False) -> str:
         if step.ignore_error:
             title += " [失败时继续]"
         lines.append(title + "  " + (step.name if full else step.title()))
+        c = None
         if step.type in (STEP_UPLOAD, STEP_REMOTE):
             c = data.connection(step.connection_id)
             lines.append("    " + (_server_label(c) if c else "（连接已删除）"))
@@ -705,6 +707,11 @@ def _task_summary(task: Task, data: AppData, full: bool = False) -> str:
                 if step.owner:
                     lines.append("    所有者  " + step.owner)
             else:
+                if step.type == STEP_REMOTE and not step.log_encoding:
+                    encoding = ENCODING_LABELS[c.log_encoding] if c and c.kind == KIND_SSH else "未选择 SSH 连接"
+                    lines.append("    日志编码  %s · 跟随 SSH 连接" % encoding)
+                else:
+                    lines.append("    日志编码  %s · 本步骤" % ENCODING_LABELS[step.log_encoding or "auto"])
                 if step.type == STEP_LOCAL and step.cwd:
                     lines.append("    工作目录  " + step.cwd)
                 lines.extend("    " + line for line in step.command.splitlines())
@@ -829,6 +836,20 @@ def _with_button(parent, variable: tk.StringVar, text: str, command: Callable) -
     return frame
 
 
+class _EncodingBox(ttk.Combobox):
+    def __init__(self, parent, encoding: str, inherit: bool = False):
+        labels = {"": "跟随 SSH 连接", **ENCODING_LABELS} if inherit else ENCODING_LABELS
+        self.codes = {label: code for code, label in labels.items()}
+        selected = encoding if inherit else encoding or "auto"
+        self.label = tk.StringVar(parent, value=labels.get(selected, ""))
+        super().__init__(parent, textvariable=self.label, state="readonly", values=list(self.codes))
+
+    def code(self) -> str:
+        if self.label.get() not in self.codes:
+            raise ValueError("请选择有效的日志编码。")
+        return self.codes[self.label.get()]
+
+
 class ConnectionDialog(_Dialog):
     def __init__(self, parent, connection: Optional[Connection]):
         super().__init__(parent, "新增连接" if connection is None else "编辑连接", "640x760", scroll=True)
@@ -863,6 +884,8 @@ class ConnectionDialog(_Dialog):
         self.field("密码", ttk.Entry(self.body, textvariable=self.password, show="●"),
                    "编辑时留空表示保留原密码" if connection else "")
         self.field("分组", ttk.Entry(self.body, textvariable=self.group), "例如 开发环境 / 生产环境")
+        self.log_encoding = _EncodingBox(self.body, c.log_encoding)
+        self.field("日志编码", self.log_encoding, "用于 SSH 任务的命令输出。Tera Term 窗口的编码由终端单独设置。")
         self.after_login = tk.Text(self.body, height=3, wrap="none", font=("Consolas", 10), **_TEXT_STYLE)
         self.after_login.insert("1.0", c.after_login)
         self.field("登录后执行", self.after_login, "仅 SSH。登录成功后依次输入，每行一条，例如：\nsudo su -\ncd /opt/tomcat/logs")
@@ -892,6 +915,7 @@ class ConnectionDialog(_Dialog):
         self.host_entry.state(["disabled" if use_file else "!disabled"])
         self.port_entry.state(["disabled" if use_file else "!disabled"])
         self.full_screen_check.state(["!disabled" if is_rdp and not use_file else "disabled"])
+        self.log_encoding.state(["disabled" if is_rdp else "!disabled"])
         self.after_login.configure(state="disabled" if is_rdp else "normal")
         self.sudo_check.state(["disabled" if is_rdp else "!disabled"])
 
@@ -945,6 +969,7 @@ class ConnectionDialog(_Dialog):
                 rdp_full_screen=kind == KIND_RDP and not use_file and self.full_screen.get(),
                 rdp_file_path=self.rdp_file.get() if use_file else "",
                 rdp_file_hash=self.rdp_hash if use_file else "", favorite=self.favorite.get(),
+                log_encoding=self.log_encoding.code() if kind == KIND_SSH else "auto",
                 after_login="" if kind == KIND_RDP else self.after_login.get("1.0", "end-1c").strip(),
                 sudo_auto_password=kind == KIND_SSH and self.sudo_auto.get())
             if use_file:
@@ -1128,6 +1153,11 @@ class StepDialog(_Dialog):
                                                 "需要时写 bash -lc '...'）。")
                 self.field("", ttk.Checkbutton(self.body, text="用 sudo 执行（整条命令以 root 运行，sudo 要密码时自动提供登录密码）",
                                                variable=self.use_sudo))
+        self.log_encoding = None
+        if step.type in (STEP_LOCAL, STEP_REMOTE):
+            self.log_encoding = _EncodingBox(self.body, step.log_encoding, inherit=step.type == STEP_REMOTE)
+            self.field("日志编码", self.log_encoding,
+                       "可为本步骤单独选择输出编码。日文 Windows 日志通常选 CP932，日志文件统一保存为 UTF-8。")
         self.field("", ttk.Checkbutton(self.body, text="此步失败时继续执行后续步骤", variable=self.ignore_error))
         self.show()
 
@@ -1180,6 +1210,7 @@ class StepDialog(_Dialog):
             if not use_sudo:
                 values["owner"] = ""
             self.result = replace(self.step, command=command, connection_id=connection_id, backup=self.backup.get(),
+                                  log_encoding=self.log_encoding.code() if self.log_encoding is not None else "",
                                   ignore_error=self.ignore_error.get(), use_sudo=use_sudo, **values).validate()
             self.destroy()
         except Exception as error:

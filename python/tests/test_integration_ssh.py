@@ -20,6 +20,11 @@ from teralink.model import STEP_REMOTE, STEP_UPLOAD, STEP_WAR, AppData, Connecti
 HOST = os.environ.get("TERALINK_SSH_TEST_HOST")
 
 
+def _printf_bytes(data):
+    # Pure ASCII command; the remote shell emits the exact bytes regardless of locale.
+    return "printf '%s'" % "".join("\\%03o" % byte for byte in data)
+
+
 @unittest.skipUnless(HOST and remote.paramiko is not None, "needs TERALINK_SSH_TEST_HOST and paramiko")
 class RealSshTests(unittest.TestCase):
     def setUp(self):
@@ -200,6 +205,60 @@ class RealSshTests(unittest.TestCase):
             self.assertIn("done", "\n".join(self.lines))
         finally:
             session.close()
+
+    def test_japanese_log_encodings_on_one_session(self):
+        session = self.session()
+        self.addCleanup(session.close)
+        for codec in ("cp932", "shift_jis", "utf-8", "euc_jp"):
+            stdout = "処理が正常に完了しました。"
+            if codec == "cp932":
+                stdout += "髙①㈱"
+            stderr = "警告：日本語のログを確認してください。"
+            command = "%s; %s >&2" % (_printf_bytes((stdout + "\r\n").encode(codec)),
+                                      _printf_bytes((stderr + "\n").encode(codec)))
+            for mode in ("auto", codec):
+                with self.subTest(codec=codec, mode=mode):
+                    lines = []
+                    code = session.run(command, lines.append, threading.Event(), log_encoding=mode)
+                    self.assertEqual(code, 0, lines)
+                    output = [line.strip() for line in lines]
+                    self.assertIn(stdout, output)
+                    self.assertIn(stderr, output)
+
+    @unittest.skipUnless(os.environ.get("TERALINK_TEST_OPENSSH") == "1", "needs key-based test SSH")
+    def test_openssh_log_encoding_and_connection_default(self):
+        self.connection.log_encoding = "shift_jis"
+        session = remote.OpenSshSession(self.connection)
+        sample = "日本語のテスト：髙①㈱"
+        for raw, mode, expected in [(b"\x81\x60", "", "\u301c"), (b"\x81\x60", "cp932", "\uff5e"),
+                                    (sample.encode("cp932"), "auto", sample), (sample.encode("utf-8"), "auto", sample)]:
+            lines = []
+            code = session.run(_printf_bytes(raw), lines.append, threading.Event(), log_encoding=mode)
+            self.assertEqual(code, 0, lines)
+            self.assertIn("  " + expected, lines)
+
+    def test_auto_handles_different_encodings_between_lines(self):
+        session = self.session()
+        self.addCleanup(session.close)
+        records = [("utf-8", "開始：ログを読み込みます。"), ("cp932", "担当者：髙①㈱"),
+                   ("euc_jp", "警告：日本語のログを確認してください。"), ("shift_jis", "処理が正常に完了しました。")]
+        payload = b"\n".join(text.encode(codec) for codec, text in records)
+        code = session.run(_printf_bytes(payload), self.lines.append, threading.Event())
+        self.assertEqual(code, 0, self.lines)
+        expected = [text for _, text in records]
+        self.assertEqual([line.strip() for line in self.lines if line.strip() in expected], expected)
+
+    def test_runner_inherits_ssh_encoding_and_resets_each_override(self):
+        # 81 60 can represent a wave dash (Shift_JIS) or fullwidth tilde (CP932).
+        self.connection.log_encoding = "shift_jis"
+        text = "処理が完了しました。髙①㈱"
+        cases = [("", b"\x81\x60"), ("cp932", b"\x81\x60"), ("auto", text.encode("utf-8")), ("", b"\x81\x60")]
+        steps = [Step(type=STEP_REMOTE, connection_id=self.connection.id, command=_printf_bytes(data),
+                      log_encoding=mode) for mode, data in cases]
+        runner = tasks.Runner(AppData(connections=[self.connection]), self.lines.append, self.confirm)
+        self.assertTrue(runner.run(Task(name="encoding", steps=steps)), self.lines)
+        expected = ["\u301c", "\uff5e", text, "\u301c"]
+        self.assertEqual([line.strip() for line in self.lines if line.strip() in expected], expected)
 
     def test_sudo_upload_into_root_owned_dir_with_owner(self):
         session = self.session()

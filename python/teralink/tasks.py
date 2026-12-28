@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import fnmatch
 import glob
-import locale
 import os
 import re
 import subprocess
@@ -15,6 +14,7 @@ from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
 from . import remote, vault
+from .logcodec import LogDecoder
 from .model import KIND_SSH, STEP_LOCAL, STEP_REMOTE, STEP_UPLOAD, STEP_WAR, AppData, Connection, Step, Task
 
 Log = Callable[[str], None]
@@ -134,22 +134,18 @@ def join_lines(command: str) -> str:
     return " && ".join(lines)
 
 
-def run_local(command: str, cwd: str, log: Log, cancel: threading.Event) -> int:
+def run_local(command: str, cwd: str, log: Log, cancel: threading.Event, log_encoding: str = "auto") -> int:
     if cwd and not os.path.isdir(cwd):
         raise StepFailed("工作目录不存在：%s" % cwd)
     command = join_lines(command)
     log("> " + command + ("    （目录：%s）" % cwd if cwd else ""))
-    encoding = locale.getpreferredencoding(False) or "utf-8"
+    decoder = LogDecoder(log, log_encoding, local=True)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = subprocess.Popen(command, shell=True, cwd=cwd or None, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags,
                                start_new_session=os.name != "nt")
 
-    def pump():
-        for raw in iter(process.stdout.readline, b""):
-            log("  " + raw.decode(encoding, "replace").rstrip("\r\n"))
-
-    reader = threading.Thread(target=pump, daemon=True)
+    reader = threading.Thread(target=decoder.pump, args=(process.stdout,), daemon=True)
     reader.start()
     try:
         while process.poll() is None:
@@ -263,7 +259,8 @@ class Runner:
     def _run_step(self, step: Step, variables: Dict[str, str]) -> None:
         if step.type == STEP_LOCAL:
             cwd = expand(step.cwd, variables)
-            code = run_local(expand(step.command, variables), cwd, self.log, self.cancel)
+            code = run_local(expand(step.command, variables), cwd, self.log, self.cancel,
+                             log_encoding=step.log_encoding or "auto")
             if code != 0:
                 raise StepFailed("命令退出码 %d" % code)
         elif step.type == STEP_WAR:
@@ -279,7 +276,7 @@ class Runner:
             variables["REMOTE_FILE"] = target
         elif step.type == STEP_REMOTE:
             code = self._session(step.connection_id).run(expand(step.command, variables), self.log, self.cancel,
-                                                         self._sudo_password(step))
+                                                         self._sudo_password(step), log_encoding=step.log_encoding)
             if code != 0:
                 raise StepFailed("服务器命令退出码 %d" % code)
 

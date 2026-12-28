@@ -323,7 +323,7 @@ class UiSmokeTest(unittest.TestCase):
         calls = []
 
         class Session(ui.remote.Session):
-            def run(self, command, log, cancel, sudo_password=None):
+            def run(self, command, log, cancel, sudo_password=None, log_encoding=""):
                 calls.append(command)
                 log("Linux fake")
                 return 0
@@ -371,6 +371,72 @@ class UiSmokeTest(unittest.TestCase):
         self.assertEqual(self.app.data.connections, [])
         self.app.tasks_tab.refresh()
         self.no_errors()
+
+    def test_log_encoding_defaults_validation_and_rdp(self):
+        ui = self.ui
+        # A pre-encoding store has no log_encoding fields.
+        data = ui.AppData.from_json({
+            "connections": [{"name": "测试", "host": "localhost", "username": "user",
+                             "protected_password": "QUJD"}],
+            "tasks": [{"name": "检查", "steps": [{"type": "local", "command": "echo ok"}]}],
+        }).validate()
+        c = data.connections[0]
+        step = data.tasks[0].steps[0]
+        self.assertEqual((c.log_encoding, step.log_encoding), ("auto", ""))
+        with self.assertRaisesRegex(ValueError, "日志编码"):
+            ui.replace(c, log_encoding="unknown").validate()
+        with self.assertRaisesRegex(ValueError, "日志编码"):
+            ui.replace(step, log_encoding="unknown").validate()
+        with mock.patch.object(ui._Dialog, "show", lambda d: None):
+            dialog = ui.ConnectionDialog(self.app.root, ui.replace(c, log_encoding="cp932"))
+            dialog.kind.set(ui.KIND_LABELS[ui.KIND_RDP])
+            dialog._kind_changed()
+            self.assertIn("disabled", dialog.log_encoding.state())
+            dialog.on_ok()
+            self.assertEqual(dialog.result.log_encoding, "auto")
+            for kind in (ui.STEP_WAR, ui.STEP_UPLOAD):
+                self.assertIsNone(ui.StepDialog(self.app.root, self.app, ui.Step(type=kind)).log_encoding)
+        self.no_errors()
+
+    def test_log_encoding_inheritance_overrides_and_task_sharing(self):
+        ui = self.ui
+        c = ui.Connection(name="日本", host="jp.example.com", username="deploy", protected_password="QUJD")
+        with mock.patch.object(ui._Dialog, "show", lambda d: None):
+            dialog = ui.ConnectionDialog(self.app.root, c)
+            self.assertEqual(dialog.log_encoding.code(), "auto")
+            dialog.log_encoding.label.set(ui.ENCODING_LABELS["cp932"])
+            dialog.on_ok()
+            self.app.commit(ui.AppData(connections=[dialog.result]))
+            saved = self.store.load().connections[0]
+            self.assertEqual(saved.log_encoding, "cp932")
+            self.assertEqual(ui.ConnectionDialog(self.app.root, saved).log_encoding.code(), "cp932")
+
+            local = ui.StepDialog(self.app.root, self.app, ui.Step(command="echo ok"))
+            self.assertEqual(local.log_encoding.code(), "auto")
+            local.log_encoding.label.set(ui.ENCODING_LABELS["shift_jis"])
+            local.on_ok()
+            step = ui.Step(type="remote", connection_id=c.id, command="cat app.log")
+            remote = ui.StepDialog(self.app.root, self.app, step)
+            self.assertEqual(remote.log_encoding.code(), "")
+            remote.on_ok()
+            override = ui.StepDialog(self.app.root, self.app, step)
+            override.log_encoding.label.set(ui.ENCODING_LABELS["auto"])
+            override.on_ok()
+            task = ui.Task(name="读取日志", steps=[local.result, remote.result, override.result])
+            self.app.commit(ui.replace(self.app.data, tasks=[task]))
+
+        summary = ui._task_summary(task, self.app.data, full=True)
+        self.assertIn(ui.ENCODING_LABELS["cp932"] + " · 跟随 SSH 连接", summary)
+        self.assertIn(ui.ENCODING_LABELS["shift_jis"] + " · 本步骤", summary)
+        self.assertIn(ui.ENCODING_LABELS["auto"] + " · 本步骤", summary)
+        self.modules["tkinter.filedialog"].next_path = os.path.join(self.folder.name, "log-task.json")
+        self.app.tasks_tab.export_task()
+        with mock.patch.object(ui._Dialog, "show", lambda d: d.on_ok()):
+            self.app.tasks_tab.import_task()
+        self.no_errors()
+        tasks = self.store.load().tasks
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual([s.log_encoding for s in tasks[-1].steps], ["shift_jis", "", "auto"])
 
     def test_import_requires_unique_ssh_target_and_resets_confirmation(self):
         ui = self.ui

@@ -275,6 +275,32 @@ class VisibilityCheckTests(unittest.TestCase):
 
 @unittest.skipUnless(WINDOWS, "Windows only")
 class LocalCommandTests(unittest.TestCase):
+    def test_japanese_stdout_and_unterminated_stderr(self):
+        from teralink import tasks
+        # Write bytes to the real pipes without relying on the CI runner's console code page.
+        for codec in ("cp932", "shift_jis", "utf-8", "euc_jp"):
+            for mode in ("auto", codec):
+                with self.subTest(codec=codec, mode=mode):
+                    stdout = "処理が正常に完了しました。"
+                    if codec == "cp932":
+                        stdout += "髙①㈱"
+                    stderr = "警告：日本語のログを確認してください。"
+                    # Both codecs encode these different characters as 81 60.
+                    if mode == "shift_jis":
+                        stderr += "\u301c"
+                    elif mode == "cp932":
+                        stderr += "\uff5e"
+                    script = ("import sys; sys.stdout.buffer.write(bytes.fromhex('%s')); "
+                              "sys.stdout.buffer.flush(); sys.stderr.buffer.write(bytes.fromhex('%s'))"
+                              % ((stdout + "\r\n").encode(codec).hex(), stderr.encode(codec).hex()))
+                    command = subprocess.list2cmdline([sys.executable, "-c", script])
+                    lines = []
+                    code = tasks.run_local(command, "", lines.append, threading.Event(), log_encoding=mode)
+                    self.assertEqual(code, 0, lines)
+                    output = [line.strip() for line in lines]
+                    self.assertIn(stdout, output)
+                    self.assertIn(stderr, output)
+
     def test_cmd_multiline_and_chinese_output(self):
         from teralink import tasks
         lines = []
@@ -345,9 +371,13 @@ class RealTkTests(unittest.TestCase):
                     self.assertTrue(app.tasks_tab.run_button.winfo_ismapped())
                     self.assertTrue(app.tasks_tab.stop_button.winfo_ismapped())
                     self.assertTrue(ui._RunDialog(root, long_task, app.data).result)
-                app.log("日志")
+                sample = "日志：日本語の処理が完了しました。髙①㈱"
+                app.log(sample)
                 app._drain_events()
                 root.update()
+                self.assertIn(sample, app.log_text.get("1.0", "end"))
+                with open(app.log_path, encoding="utf-8") as handle:
+                    self.assertIn(sample, handle.read())
                 self.assertEqual(errors, [])
                 app.closing = True
                 root.destroy()

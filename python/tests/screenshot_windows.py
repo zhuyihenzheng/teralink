@@ -15,7 +15,7 @@ def main(out: str) -> None:
     from PIL import ImageGrab
     from teralink import tasks, ui, vault
     from teralink.app import _enable_dpi_awareness
-    from teralink.model import AppData, Connection, Step, Store
+    from teralink.model import AppData, Connection, Step, Store, Task
 
     _enable_dpi_awareness()
     os.makedirs(out, exist_ok=True)
@@ -27,7 +27,17 @@ def main(out: str) -> None:
                      notes="Tomcat 9 / JDK 17", protected_password=vault.protect("x"))
     desk = Connection(name="远程桌面", kind="rdp", host="pc.example.com", port=3389, username="CORP\\me",
                       protected_password=vault.protect("x"), favorite=True)
-    data = AppData(connections=[ssh, desk], tasks=list(tasks.templates(ssh.id).values()))
+    # Use real binary subprocess output so the screenshot exercises the same path as a task.
+    samples = [("cp932", "処理開始　担当者：髙橋　㈱テスト①"),
+               ("shift_jis", "ファイルの読み込みが完了しました。"),
+               ("euc_jp", "警告：設定ファイルを確認してください。"),
+               ("utf-8", "処理終了　すべてのテストが完了しました。")]
+    with open(os.path.join(folder, "sample_output.py"), "w", encoding="ascii") as script:
+        script.write("import sys\n")
+        for codec, sample in samples:
+            script.write("sys.stdout.buffer.write(%r)\n" % ((sample + "\r\n").encode(codec),))
+    demo = Task(name="日文日志检查", steps=[Step(command="python sample_output.py", cwd=folder)])
+    data = AppData(connections=[ssh, desk], tasks=list(tasks.templates(ssh.id).values()) + [demo])
     store.save(data)
     root = tk.Tk()
     app = ui.App(root, store, data)
@@ -45,10 +55,14 @@ def main(out: str) -> None:
     root.attributes("-topmost", True)
     grab(root, "1-connections")
     app.notebook.select(1)
-    for line in ("══ 开始任务「Maven 打包并部署」", "── 第 1/3 步：Maven 打包", "> mvn -q clean package -DskipTests",
-                 "── 第 2/3 步：上传 WAR", "  上传 50%（12.0 MB / 24.0 MB）", "══ 任务完成，用时 18.2 秒"):
-        app.log(line)
+    app.tasks_tab.refresh(select=demo.id)
+    app.clear_log()
+    if not tasks.Runner(data, app.log, app.confirm_host_key).run(demo):
+        raise AssertionError("Sample subprocess failed")
     app._drain_events()
+    for _, sample in samples:
+        if sample not in app.log_text.get("1.0", "end"):
+            raise AssertionError("Japanese output missing from actual Tk log")
     grab(root, "2-tasks")
 
     def show(dialog):

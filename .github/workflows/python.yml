@@ -81,14 +81,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Start a password-login sshd on port 2222
+      - name: Start a loopback sshd on port 2222
         run: |
           sudo useradd -m -s /bin/bash deploy
-          echo 'deploy:Ci-Pass-123' | sudo chpasswd
-          sudo apt-get install -y -qq openssh-server unzip >/dev/null
+          sudo apt-get install -y -qq openssh-client openssh-server unzip >/dev/null
           sudo mkdir -p /run/sshd
           sudo ssh-keygen -A
-          sudo /usr/sbin/sshd -p 2222 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=yes
+          sudo /usr/sbin/sshd -p 2222 -o ListenAddress=127.0.0.1 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=yes
           # sudo that asks for the password, like a typical company server; and a tomcat account for chown
           echo 'deploy ALL=(ALL) ALL' | sudo tee /etc/sudoers.d/deploy
           sudo useradd -r tomcat
@@ -98,5 +97,15 @@ jobs:
           TERALINK_SSH_TEST_HOST: 127.0.0.1
           TERALINK_SSH_TEST_PORT: "2222"
           TERALINK_SSH_TEST_USER: deploy
-          TERALINK_SSH_TEST_PASSWORD: Ci-Pass-123
-        run: python -m unittest discover -s tests -v
+          TERALINK_TEST_OPENSSH: "1"
+        run: |
+          export TERALINK_SSH_TEST_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+          printf 'deploy:%s\n' "$TERALINK_SSH_TEST_PASSWORD" | sudo chpasswd
+          # Exercise the key-only OpenSSH fallback on this disposable runner as well as Paramiko.
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/teralink-ci"
+          sudo install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
+          sudo install -m 600 -o deploy -g deploy "$RUNNER_TEMP/teralink-ci.pub" /home/deploy/.ssh/authorized_keys
+          eval "$(ssh-agent -s)"
+          trap 'ssh-agent -k >/dev/null' EXIT
+          ssh-add "$RUNNER_TEMP/teralink-ci"
+          python -m unittest discover -s tests -v

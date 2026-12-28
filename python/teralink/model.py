@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from .logcodec import ENCODING_LABELS
+
 KIND_SSH = "ssh"
 KIND_RDP = "rdp"
 KINDS = (KIND_SSH, KIND_RDP)
@@ -91,6 +93,7 @@ class Connection:
     last_launched: str = ""
     after_login: str = ""          # SSH: commands typed into Tera Term after login, one per line
     sudo_auto_password: bool = False  # answer sudo's password prompt with the login password
+    log_encoding: str = "auto"    # SSH task output, independent of the Tera Term terminal settings
 
     def after_login_commands(self) -> List[str]:
         return [line.strip() for line in self.after_login.splitlines() if line.strip()]
@@ -100,6 +103,8 @@ class Connection:
             raise ValueError("连接 ID 无效。")
         if self.kind not in KINDS:
             raise ValueError("连接类型无效。")
+        if not isinstance(self.log_encoding, str) or self.log_encoding not in ENCODING_LABELS:
+            raise ValueError("连接的日志编码无效。")
         if (len(self.rdp_file_path) > 4096 or _has_control(self.rdp_file_path)
                 or (self.rdp_file_path and not self.rdp_file_path.lower().endswith(".rdp"))):
             raise ValueError("请选择有效的 .rdp 连接文件。")
@@ -178,10 +183,15 @@ class Step:
     owner: str = ""          # upload with sudo: chown target, e.g. tomcat:tomcat
     # common
     ignore_error: bool = False
+    log_encoding: str = ""  # empty means automatic for local commands, inherit the SSH connection for remote
 
     def validate(self) -> "Step":
         if self.type not in STEP_TYPES:
             raise ValueError("步骤类型无效：%s" % self.type)
+        if self.log_encoding != "" and (self.type not in (STEP_LOCAL, STEP_REMOTE)
+                                        or not isinstance(self.log_encoding, str)
+                                        or self.log_encoding not in ENCODING_LABELS):
+            raise ValueError("请为本地命令或服务器命令选择有效的日志编码。")
         if len(self.name) > 100:
             raise ValueError("步骤名称最多 100 字。")
         if self.type == STEP_LOCAL and not self.command.strip():

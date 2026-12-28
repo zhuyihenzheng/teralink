@@ -340,7 +340,7 @@ class FakeSession(remote.Session):
         self.sudo.append(("upload", sudo_password, owner))
         return remote_dir + "/" + (remote_name or os.path.basename(local))
 
-    def run(self, command, log, cancel, sudo_password=None):
+    def run(self, command, log, cancel, sudo_password=None, *, log_encoding=""):
         self.calls.append(("run", command))
         self.sudo.append(("run", sudo_password))
         return 1 if command == self.fail_command else 0

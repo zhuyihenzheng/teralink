@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from . import vault
+from .logcodec import LogDecoder
 from .model import Connection, validate_remote_dir, validate_remote_name
 from .paths import known_hosts_file
 
@@ -131,7 +132,8 @@ class Session:
                cancel: threading.Event, sudo_password: Optional[str] = None, owner: str = "") -> str:
         raise NotImplementedError
 
-    def run(self, command: str, log: Log, cancel: threading.Event, sudo_password: Optional[str] = None) -> int:
+    def run(self, command: str, log: Log, cancel: threading.Event, sudo_password: Optional[str] = None,
+            *, log_encoding: str = "") -> int:
         raise NotImplementedError
 
     def close(self) -> None:
@@ -267,7 +269,8 @@ class ParamikoSession(Session):
         log("  上传完成：%s%s" % (target, "（所有者 %s）" % owner if owner else ""))
         return target
 
-    def run(self, command, log, cancel, sudo_password=None, quiet=False):
+    def run(self, command, log, cancel, sudo_password=None, quiet=False, *, log_encoding=""):
+        decoder = LogDecoder(log, log_encoding or self.connection.log_encoding)
         if not quiet:
             log("$ " + ("sudo " if sudo_password is not None else "") + command)
         channel = self.client.get_transport().open_session()
@@ -295,7 +298,7 @@ class ParamikoSession(Session):
                         channel.shutdown_write()
                     *lines, pending = pending.split(b"\n")
                     for line in lines:
-                        log("  " + line.decode("utf-8", "replace").rstrip("\r"))
+                        decoder.line(line)
                 elif channel.exit_status_ready():
                     while channel.recv_ready():
                         pending += channel.recv(65536)
@@ -304,7 +307,7 @@ class ParamikoSession(Session):
                     channel.status_event.wait(0.1)
             for line in pending.split(b"\n"):
                 if line:
-                    log("  " + line.decode("utf-8", "replace").rstrip("\r"))
+                    decoder.line(line)
             return channel.recv_exit_status()
         finally:
             channel.close()
@@ -331,11 +334,12 @@ class OpenSshSession(Session):
     def _target(self) -> str:
         return "%s@%s" % (self.connection.username, self.connection.host)
 
-    def _exec(self, args, log, cancel) -> int:
+    def _exec(self, args, log, cancel, log_encoding="") -> int:
+        decoder = LogDecoder(log, log_encoding or self.connection.log_encoding)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, creationflags=flags)
-        reader = threading.Thread(target=_pump, args=(process, log), daemon=True)
+        reader = threading.Thread(target=decoder.pump, args=(process.stdout,), daemon=True)
         reader.start()
         try:
             while process.poll() is None:
@@ -380,16 +384,11 @@ class OpenSshSession(Session):
         log("  上传完成：%s" % target)
         return target
 
-    def run(self, command, log, cancel, sudo_password=None):
+    def run(self, command, log, cancel, sudo_password=None, *, log_encoding=""):
         if sudo_password is not None:
             raise RemoteError("sudo 步骤需要 paramiko，请先运行 install-deps.bat。")
         log("$ " + command)
-        return self._exec(["ssh"] + self._options("-p") + [self._target(), command], log, cancel)
-
-
-def _pump(process, log: Log) -> None:
-    for raw in iter(process.stdout.readline, b""):
-        log("  " + raw.decode("utf-8", "replace").rstrip("\r\n"))
+        return self._exec(["ssh"] + self._options("-p") + [self._target(), command], log, cancel, log_encoding)
 
 
 def _human(size: float) -> str:
